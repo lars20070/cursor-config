@@ -1,2 +1,5 @@
 # macOS
 .DS_store
+
+# Includes secrets
+/.cursor/mcp.json
