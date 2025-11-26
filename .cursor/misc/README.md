@@ -1,0 +1,1 @@
+This folder contains miscellaneous documents used for the creation of the Cursor rules. They might include deep research reports from Claude, or Mermaid diagrams providing rough overviews.

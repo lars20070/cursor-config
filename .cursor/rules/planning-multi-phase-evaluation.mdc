@@ -1,0 +1,297 @@
+---
+description: Rules for planning evaluation pipelines
+globs: []
+alwaysApply: false
+---
+
+# Multi-Phase Evaluation Architecture
+
+Design patterns for building scalable, extensible evaluation pipelines.
+
+## Four-Phase MapReduce Pattern
+
+**Map → Partition → Reduce → Final Reduce** enables parallelization and hierarchical insights:
+
+1. **Map**: Per-case evaluation (parallelizable)
+   ```python
+   def _evaluate_case(self, case: EvalCase) -> dict[str, float]:
+       scores = {eval.name: eval.evaluate(case).score for eval in self.evaluators}
+       return {'case_id': case.id, 'group': self.group_by(case), **scores}
+   ```
+
+2. **Partition**: Group by metadata (category, difficulty, user segment)
+   ```python
+   groups = defaultdict(list)
+   for result in case_results:
+       group_key = result.pop('group')
+       groups[group_key].append(result)
+   ```
+
+3. **Reduce**: Aggregate within groups
+   ```python
+   group_aggregates = {
+       key: self.aggregation_strategy.aggregate(results)
+       for key, results in groups.items()
+   }
+   ```
+
+4. **Final Reduce**: Experiment-level metrics (cross-group variance, worst/best group)
+   ```python
+   experiment_metrics = {
+       'cross_group_variance': np.var(group_means),
+       'worst_group': min(group_means),
+       'best_group': max(group_means)
+   }
+   ```
+
+## Case vs Dataset Evaluators
+
+**Separate protocols** prevent forcing dataset metrics through per-case interfaces:
+
+```python
+class PerCaseEvaluator(Protocol):
+    """Operates on individual cases"""
+    def evaluate(self, case: EvalCase) -> float: ...
+
+class DatasetEvaluator(Protocol):
+    """Operates on entire dataset - not reducible to per-case"""
+    def evaluate_dataset(self, cases: list[EvalCase]) -> dict[str, float]: ...
+```
+
+**Dataset-only metrics**: diversity, consistency, coverage—don't make sense per-case.
+
+Example: Diversity metric measures uniqueness across all outputs
+```python
+class DiversityMetric:
+    def evaluate_dataset(self, cases: list[EvalCase]) -> dict[str, float]:
+        outputs = [c.output for c in cases]
+        unique = set(outputs)
+        return {'diversity_ratio': len(unique) / len(outputs)}
+```
+
+## Strategy Pattern for Aggregation
+
+**Swappable strategies** without rewriting evaluation logic:
+
+```python
+class AggregationStrategy(Protocol):
+    def aggregate(self, values: list[float]) -> dict[str, float]: ...
+
+class MeanAggregation:
+    def aggregate(self, values: list[float]) -> dict[str, float]:
+        return {'mean': np.mean(values), 'std': np.std(values)}
+
+class RobustAggregation:
+    """Outlier-resistant using percentiles"""
+    def aggregate(self, values: list[float]) -> dict[str, float]:
+        filtered = values[(values >= p5) & (values <= p95)]
+        return {'robust_mean': np.mean(filtered), 'median': np.median(values)}
+
+# Runtime swapping
+aggregator = MetricAggregator(MeanAggregation())
+aggregator.set_strategy(RobustAggregation())  # Change behavior dynamically
+```
+
+## Hierarchical Aggregation
+
+**Three levels** enable sophisticated analysis:
+
+- **Level 1**: Per-case scores (already computed)
+- **Level 2**: Per-group statistics (mean, std, pass rate per category/difficulty)
+- **Level 3**: Experiment-wide (cross-group variance, worst/best group performance)
+
+Key insight: Level 3 reveals fairness issues—e.g., model performs well on average but fails for specific subgroups.
+
+```python
+class HierarchicalAggregator:
+    def aggregate_hierarchical(self, cases, results, metadata):
+        per_case = results  # Level 1
+        per_group = self._partition_and_aggregate(results, metadata)  # Level 2
+        experiment = self._cross_group_analysis(per_group)  # Level 3
+        return HierarchicalReport(per_case, per_group, experiment)
+```
+
+## Visitor Pattern for Extensibility
+
+**Add new evaluations** without modifying case structures:
+
+```python
+class EvalCase(ABC):
+    @abstractmethod
+    def accept(self, visitor: 'CaseVisitor') -> Any: ...
+
+class TextCase(EvalCase):
+    def accept(self, visitor): return visitor.visit_text_case(self)
+
+class CodeCase(EvalCase):
+    def accept(self, visitor): return visitor.visit_code_case(self)
+
+# Add new evaluator without changing case classes
+class BLEUEvaluator(CaseVisitor):
+    def visit_text_case(self, case): return calculate_bleu(case.output, case.expected)
+    def visit_code_case(self, case): return 0.0  # Not applicable
+```
+
+## Bundle Pattern for Multi-Evaluator Pipelines
+
+**Namespace and merge** results from multiple evaluators:
+
+```python
+@dataclass
+class EvaluatorBundle:
+    name: str
+    evaluator: Evaluator
+    config: dict[str, Any]
+
+class MultiEvaluatorRunner:
+    def evaluate(self, data: list[EvalCase]) -> dict:
+        all_metrics = {}
+        for bundle in self.bundles:
+            result = bundle.evaluator.evaluate(data, **bundle.config)
+            all_metrics[bundle.name] = result.metrics
+        return self._flatten_metrics(all_metrics)  # semantic.score → semantic_score
+```
+
+## Evaluator Inheritance Pattern
+
+**Inheritance is the correct architectural choice for evaluators.** Unlike user-facing task callables, evaluators are framework components that require formal contracts.
+
+### Why Inheritance for Evaluators
+
+**1. Serialization is Core to the Framework**
+
+Evaluators must be saveable to YAML/JSON for version control and sharing:
+
+```yaml
+evaluators:
+  - IsInstance: str
+  - LLMJudge:
+      rubric: "Output should be polite"
+      model: "openai:gpt-4"
+      include_input: true
+```
+
+**Cannot serialize arbitrary Python functions.** Inheritance with `EvaluatorSpec` enables:
+- Version-controlled evaluation configurations
+- Reproducible experiments across environments
+- Shareable evaluation suites across teams
+- Registry-based component discovery
+
+**2. Type-Safe Configuration with Validation**
+
+Evaluators have structured configuration that needs compile-time and runtime validation:
+
+```python
+@dataclass
+class LLMJudge(PerCaseEvaluator):
+    rubric: str  # Required - validated at parse time
+    model: models.Model | None = None
+    include_input: bool = False
+    score: OutputConfig | Literal[False] = False
+```
+
+Benefits over procedures:
+- **Compile-time type checking** of configuration in IDE
+- **Runtime validation** when loading from YAML (catches typos, wrong types)
+- **Clear error messages** with field-level granularity
+- **IDE autocomplete** for all parameters
+
+**3. Registry Pattern for Component Discovery**
+
+Framework needs to instantiate evaluators by name from YAML:
+
+```python
+registry: dict[str, type[PerCaseEvaluator]] = {
+    'IsInstance': IsInstance,
+    'LLMJudge': LLMJudge,
+    # ...
+}
+evaluator_class = registry[spec.name]
+instance = evaluator_class(**spec.arguments)
+```
+
+Procedures would require fragile manual function registries without type safety.
+
+**4. Formal Contracts for Framework Integration**
+
+The base class enforces consistent interfaces across all evaluators:
+
+```python
+class PerCaseEvaluator(Generic[InputsT, OutputT, MetadataT], metaclass=_StrictABCMeta):
+    @abstractmethod
+    def evaluate(self, ctx: EvaluatorContext) -> EvaluatorOutput | Awaitable[EvaluatorOutput]:
+        ...
+    
+    def as_spec(self) -> EvaluatorSpec:
+        """Serialization protocol"""
+        ...
+    
+    def get_serialization_name(self) -> str:
+        """Registry name"""
+        ...
+```
+
+This enables the framework to:
+- Serialize any evaluator consistently
+- Load evaluators from YAML regardless of implementation
+- Report evaluator configuration in results
+- Handle sync and async evaluators uniformly
+
+**5. Real-World Complexity Demands Structure**
+
+Production evaluators like `LLMJudge` have:
+- 7+ configuration parameters
+- Complex async initialization
+- Multiple output modes
+- Model lifecycle management
+
+This is **not a simple function**—it's a configurable component that benefits from:
+- Structured fields with defaults
+- Type annotations with validation
+- Comprehensive docstrings
+- Reusable across projects
+
+### When NOT to Use Inheritance
+
+The **task callable** in `Dataset.evaluate(task=...)` correctly uses the callable pattern:
+
+```python
+async def evaluate(
+    self,
+    task: Callable[[InputsT], OutputT] | Callable[[InputsT], Awaitable[OutputT]],
+    ...
+):
+    """Task can be ANY callable - no inheritance required"""
+```
+
+**Decision criteria:**
+- ✅ Use **callables** when users provide one-off functions (tasks, transformers)
+- ✅ Use **inheritance** when defining reusable framework components (evaluators, models)
+
+## Design Checklist
+
+When building evaluation pipelines:
+
+- ✅ **MapReduce phases**: Map (parallel per-case) → Partition → Reduce → Final Reduce
+- ✅ **Separate protocols**: `PerCaseEvaluator` vs `DatasetEvaluator`
+- ✅ **Strategy pattern**: Swappable aggregation (mean, robust, bootstrap)
+- ✅ **Three-level aggregation**: case → group → experiment
+- ✅ **Visitor for extensibility**: Add evaluations without modifying case structures
+- ✅ **Namespace bundles**: Avoid metric name collisions across evaluators
+- ✅ **Parallelization**: Map phase with `ProcessPoolExecutor` or async
+- ✅ **Group by metadata**: Enable fairness analysis across subgroups
+- ✅ **Evaluator inheritance**: Use `PerCaseEvaluator` base class for serialization/validation/registry
+- ✅ **Task callables**: Accept any callable for user-provided task functions
+
+## Anti-Patterns
+
+❌ Forcing dataset metrics through per-case interface  
+❌ Hard-coding aggregation strategy (use Protocol)  
+❌ Single-level aggregation (miss group-level insights)  
+❌ Tight coupling between evaluation and aggregation  
+❌ No metadata for grouping (can't analyze subgroups)  
+❌ Modifying case classes to add new evaluators (use Visitor)  
+❌ **Using procedures/functions for evaluators** (breaks serialization, validation, registry)  
+❌ **Forcing inheritance for task callables** (reduces user flexibility)  
+
+See `planning.mdc` for general architecture patterns.
